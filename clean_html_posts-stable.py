@@ -116,6 +116,9 @@ def transform_html_body(raw_html):
     return str(soup)
 
 def download_images_from_html_column(df, html_column, base_folder="DownloadedImages"):
+    """Download all images found in HTML content with enhanced error tracking"""
+    download_log = []
+    
     for idx, row in df.iterrows():
         html_content = row.get(html_column)
         title = row.get("name")
@@ -131,37 +134,117 @@ def download_images_from_html_column(df, html_column, base_folder="DownloadedIma
         os.makedirs(article_folder, exist_ok=True)
         
         soup = BeautifulSoup(str(html_content), "html.parser")
-        for img_idx, img_tag in enumerate(soup.find_all("img")):
+        img_tags = soup.find_all("img")
+        
+        for img_idx, img_tag in enumerate(img_tags):
+            # Try to get image URL from src first, then srcset as fallback
             img_url = img_tag.get("src")
+            
+            # If no src, try to extract from srcset
+            if not img_url or not str(img_url).strip():
+                srcset = img_tag.get("srcset")
+                if srcset:
+                    # srcset format: "url1 size1, url2 size2, ..."
+                    # Extract the first URL
+                    urls = [url.strip().split()[0] for url in str(srcset).split(",") if url.strip()]
+                    if urls:
+                        img_url = urls[0]
+            
             if not img_url:
+                download_log.append({
+                    'row': idx,
+                    'title': title,
+                    'status': 'SKIPPED',
+                    'reason': 'No src or srcset found'
+                })
                 continue
             
             img_url = str(img_url).strip()
-            if not img_url or img_url.lower().startswith("data:"):
+            
+            # Skip data URIs
+            if img_url.lower().startswith("data:"):
+                download_log.append({
+                    'row': idx,
+                    'title': title,
+                    'status': 'SKIPPED',
+                    'reason': 'Data URI'
+                })
                 continue
             
+            # Validate URL scheme
             try:
                 parsed_url = urlparse(img_url)
                 if parsed_url.scheme.lower() not in {"http", "https"}:
+                    download_log.append({
+                        'row': idx,
+                        'title': title,
+                        'url': img_url,
+                        'status': 'SKIPPED',
+                        'reason': f'Invalid scheme: {parsed_url.scheme}'
+                    })
                     continue
                 filename = os.path.basename(parsed_url.path) or f"embedded_{idx}_{img_idx}.jpg"
-            except Exception:
+            except Exception as e:
                 filename = f"embedded_{idx}_{img_idx}.jpg"
+                download_log.append({
+                    'row': idx,
+                    'title': title,
+                    'url': img_url,
+                    'status': 'ERROR',
+                    'reason': f'URL parse error: {str(e)}'
+                })
+                continue
             
             save_path = os.path.join(article_folder, filename)
+            
+            # Skip if already exists
             if os.path.exists(save_path):
+                download_log.append({
+                    'row': idx,
+                    'title': title,
+                    'url': img_url,
+                    'filename': filename,
+                    'status': 'EXISTS',
+                    'reason': 'Already downloaded'
+                })
                 continue
             
-            try:
-                response = requests.get(img_url.strip(), timeout=10)
-                response.raise_for_status()
-                with open(save_path, "wb") as f:
-                    f.write(response.content)
-            except Exception:
-                continue
+            # Try to download with retries
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    response = requests.get(img_url.strip(), timeout=15)
+                    response.raise_for_status()
+                    with open(save_path, "wb") as f:
+                        f.write(response.content)
+                    download_log.append({
+                        'row': idx,
+                        'title': title,
+                        'url': img_url,
+                        'filename': filename,
+                        'status': 'SUCCESS',
+                        'attempt': attempt + 1
+                    })
+                    break
+                except Exception as e:
+                    if attempt == max_retries - 1:
+                        download_log.append({
+                            'row': idx,
+                            'title': title,
+                            'url': img_url,
+                            'filename': filename,
+                            'status': 'FAILED',
+                            'reason': str(e),
+                            'attempts': max_retries
+                        })
+                    continue
+    
+    return download_log
 
 def download_and_replace_with_filename(df, image_column, base_folder="DownloadedImages", hero_mode=False):
+    """Download images and replace URLs with filenames, with retry logic"""
     updated_filenames = []
+    download_log = []
     
     for idx, row in df.iterrows():
         image_url = row.get(image_column)
@@ -187,18 +270,52 @@ def download_and_replace_with_filename(df, image_column, base_folder="Downloaded
         
         save_path = os.path.join(target_folder, filename)
         
-        try:
-            response = requests.get(image_url.strip(), timeout=30)
-            response.raise_for_status()
-            with open(save_path, "wb") as f:
-                f.write(response.content)
-            updated_filenames.append(filename)
-        except Exception:
+        # Try to download with retries
+        max_retries = 3
+        success = False
+        
+        for attempt in range(max_retries):
+            try:
+                response = requests.get(image_url.strip(), timeout=30)
+                response.raise_for_status()
+                with open(save_path, "wb") as f:
+                    f.write(response.content)
+                updated_filenames.append(filename)
+                success = True
+                download_log.append({
+                    'row': idx,
+                    'title': title,
+                    'url': image_url,
+                    'filename': filename,
+                    'column': image_column,
+                    'status': 'SUCCESS',
+                    'attempt': attempt + 1
+                })
+                break
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    updated_filenames.append("")
+                    download_log.append({
+                        'row': idx,
+                        'title': title,
+                        'url': image_url,
+                        'column': image_column,
+                        'status': 'FAILED',
+                        'reason': str(e),
+                        'attempts': max_retries
+                    })
+                continue
+        
+        if not success:
             updated_filenames.append("")
     
     df[image_column] = updated_filenames
+    return download_log
 
 def download_all_images(df, image_column, base_folder="DownloadedImages"):
+    """Download all pipe-separated images with retry logic"""
+    download_log = []
+    
     for idx, row in df.iterrows():
         image_urls = row.get(image_column)
         title = row.get("name")
@@ -223,17 +340,41 @@ def download_all_images(df, image_column, base_folder="DownloadedImages"):
             
             save_path = os.path.join(article_folder, filename)
             
-            try:
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                with open(save_path, "wb") as f:
-                    f.write(response.content)
-            except Exception:
-                pass
+            # Try to download with retries
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    response = requests.get(url, timeout=30)
+                    response.raise_for_status()
+                    with open(save_path, "wb") as f:
+                        f.write(response.content)
+                    download_log.append({
+                        'row': idx,
+                        'title': title,
+                        'url': url,
+                        'filename': filename,
+                        'status': 'SUCCESS',
+                        'attempt': attempt + 1
+                    })
+                    break
+                except Exception as e:
+                    if attempt == max_retries - 1:
+                        download_log.append({
+                            'row': idx,
+                            'title': title,
+                            'url': url,
+                            'status': 'FAILED',
+                            'reason': str(e),
+                            'attempts': max_retries
+                        })
+                    continue
+    
+    return download_log
 
 def process_batch(df_batch):
     """Process a single batch of rows"""
     df = df_batch.copy()
+    all_download_logs = []
     
     # Normalize column names
     df.columns = [col.strip().lower() for col in df.columns]
@@ -252,7 +393,8 @@ def process_batch(df_batch):
     html_col = "body (html code without cms links)"
     if html_col in df.columns:
         df[html_col] = df[html_col].apply(fix_mojibake)
-        download_images_from_html_column(df, html_col, base_folder="DownloadedImages")
+        html_logs = download_images_from_html_column(df, html_col, base_folder="DownloadedImages")
+        all_download_logs.extend(html_logs)
         df[html_col] = df[html_col].apply(transform_html_body)
     
     # Process image columns
@@ -265,19 +407,21 @@ def process_batch(df_batch):
     for col, hero_mode in image_columns:
         col_lower = col.lower()
         if col_lower in df.columns:
-            download_and_replace_with_filename(df, col_lower, base_folder="DownloadedImages", hero_mode=hero_mode)
+            img_logs = download_and_replace_with_filename(df, col_lower, base_folder="DownloadedImages", hero_mode=hero_mode)
+            all_download_logs.extend(img_logs)
     
     # Process all images column
     all_images_col = "all images"
     if all_images_col in df.columns:
-        download_all_images(df, all_images_col, base_folder="DownloadedImages")
+        all_img_logs = download_all_images(df, all_images_col, base_folder="DownloadedImages")
+        all_download_logs.extend(all_img_logs)
         df = df.drop(columns=[all_images_col])
     
     # Final unicode cleanup
     for col in df.select_dtypes(include=["object"]).columns:
         df[col] = df[col].apply(final_unicode_cleanup)
     
-    return df
+    return df, all_download_logs
 
 def process_csv_in_batches(input_csv_path, output_csv_path, batch_size=BATCH_SIZE):
     """Main processing function that handles batches and tracks progress"""
@@ -298,6 +442,7 @@ def process_csv_in_batches(input_csv_path, output_csv_path, batch_size=BATCH_SIZ
     
     processed_indices = set()
     first_batch = True
+    all_download_logs = []
     
     # Process in batches
     with tqdm(total=total_rows, desc="Processing rows", unit="rows") as pbar:
@@ -307,7 +452,8 @@ def process_csv_in_batches(input_csv_path, output_csv_path, batch_size=BATCH_SIZ
             
             try:
                 # Process the batch
-                processed_df = process_batch(batch_df)
+                processed_df, download_logs = process_batch(batch_df)
+                all_download_logs.extend(download_logs)
                 
                 # Track processed indices
                 batch_indices = batch_df['__batch_index'].tolist()
@@ -337,6 +483,18 @@ def process_csv_in_batches(input_csv_path, output_csv_path, batch_size=BATCH_SIZ
     print(f"\n✅ Initial processing complete!")
     print(f"📁 Output saved to: {output_csv_path}")
     
+    # Save download log
+    if all_download_logs:
+        log_df = pd.DataFrame(all_download_logs)
+        log_path = "image_download_log.csv"
+        log_df.to_csv(log_path, index=False, encoding='utf-8')
+        
+        # Print summary
+        failed_downloads = log_df[log_df['status'] == 'FAILED']
+        if len(failed_downloads) > 0:
+            print(f"\n⚠️  {len(failed_downloads)} images failed to download")
+            print(f"📄 Check {log_path} for details")
+    
     # Check for skipped rows
     all_indices = set(range(total_rows))
     skipped_indices = all_indices - processed_indices
@@ -358,16 +516,15 @@ def process_skipped_rows(input_csv_path, output_csv_path, skipped_indices):
     full_df = pd.read_csv(input_csv_path, encoding='utf-8')
     full_df['__batch_index'] = full_df.index
     
-    # Read existing output to append to it
-    existing_df = pd.read_csv(output_csv_path, encoding='utf-8')
-    
     successfully_processed = []
+    retry_download_logs = []
     
     with tqdm(total=len(skipped_indices), desc="Reprocessing skipped rows", unit="rows") as pbar:
         for idx in sorted(skipped_indices):
             try:
                 row_df = full_df.iloc[[idx]].copy()
-                processed_df = process_batch(row_df)
+                processed_df, download_logs = process_batch(row_df)
+                retry_download_logs.extend(download_logs)
                 
                 # Remove tracking column
                 if '__batch_index' in processed_df.columns:
@@ -389,6 +546,13 @@ def process_skipped_rows(input_csv_path, output_csv_path, skipped_indices):
                 print(f"\n❌ Error reprocessing row {idx}: {e}")
                 pbar.update(1)
                 continue
+    
+    # Save retry download log
+    if retry_download_logs:
+        retry_log_df = pd.DataFrame(retry_download_logs)
+        retry_log_path = "image_download_log_retry.csv"
+        retry_log_df.to_csv(retry_log_path, index=False, encoding='utf-8')
+        print(f"📄 Retry download log saved to: {retry_log_path}")
     
     still_skipped = set(skipped_indices) - set(successfully_processed)
     
